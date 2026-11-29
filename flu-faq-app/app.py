@@ -2,6 +2,11 @@ import streamlit as st
 import json
 import os
 import io
+import re
+import time
+import html as html_lib
+import urllib.request
+from urllib.parse import urlparse, urljoin
 from datetime import date, datetime, timedelta, timezone
 import jieba
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -101,6 +106,159 @@ class FluRAGRetriever:
         return results
 
 
+
+# ---------------------------------------------------------------------------
+# 1-2. 即時網路檢索：先抓官方網頁，失敗才退回本機題庫
+# ---------------------------------------------------------------------------
+CDC_HOME = "https://www.cdc.gov.tw/"
+ALLOWED_DOMAINS = ("cdc.gov.tw", "mohw.gov.tw", "fda.gov.tw", "hpa.gov.tw")
+FETCH_TTL = 1800  # 同一網址 30 分鐘內不重抓
+_page_cache = {}
+HEADERS = {"User-Agent": "Mozilla/5.0 (flu-rag-live-fetch)"}
+
+
+def is_authoritative(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in ALLOWED_DOMAINS)
+
+
+def fetch_page(url: str):
+    """回傳 (ok, html或錯誤訊息)。只處理官方網域的 HTML；失敗不快取。"""
+    if not is_authoritative(url) or url.lower().endswith(".pdf"):
+        return False, "非官方網域或 PDF，略過"
+    hit = _page_cache.get(url)
+    if hit and time.time() - hit[0] < FETCH_TTL:
+        return True, hit[1]
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status != 200:
+                return False, f"HTTP {resp.status}"
+            ctype = resp.headers.get("Content-Type", "").lower()
+            if "html" not in ctype:
+                return False, f"非 HTML（{ctype}）"
+            body = resp.read(2_000_000).decode("utf-8", errors="ignore")
+        _page_cache[url] = (time.time(), body)
+        return True, body
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def html_to_chunks(body: str, max_len: int = 250):
+    """把網頁轉成純文字，再合併成約 250 字的段落供檢索。"""
+    body = re.sub(r"(?is)<(script|style|noscript|header|footer|nav)\b.*?</\1>", "", body)
+    body = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section)>", "\n", body)
+    body = re.sub(r"(?s)<[^>]+>", "", body)
+    lines = [re.sub(r"\s+", " ", html_lib.unescape(l)).strip() for l in body.split("\n")]
+    lines = [l for l in lines if len(l) >= 12]
+    chunks, buf = [], ""
+    for l in lines:
+        if len(buf) + len(l) > max_len and buf:
+            chunks.append(buf)
+            buf = ""
+        buf += (" " if buf else "") + l
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def extract_home_news(body: str):
+    """從疾管署首頁抓最新新聞標題與連結。"""
+    items = re.findall(r'<a[^>]+href="(/Bulletin/Detail/[^"]+)"[^>]*title="([^"]+)"', body)
+    seen, out = set(), []
+    for href, title in items:
+        title = html_lib.unescape(title).strip()
+        if title and title not in seen:
+            seen.add(title)
+            out.append((urljoin(CDC_HOME, href), title))
+    return out
+
+
+def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float = 0.05):
+    """
+    回傳 (docs, status_message)。
+    來源：①題庫中最相關條目所指向的官方網頁（即時抓取）②疾管署首頁最新消息。
+    """
+    today = now_taipei().date().isoformat()
+    passages, errors, used_urls = [], [], set()
+
+    # ① 用題庫找出「該去哪些官方頁面」，再即時抓取頁面內容
+    for seed in retriever.retrieve(user_query, top_k=3, threshold=0.0):
+        url = seed["source_url"]
+        if url in used_urls:
+            continue
+        used_urls.add(url)
+        ok, body = fetch_page(url)
+        if not ok:
+            errors.append(f"{url} → {body}")
+            continue
+        for chunk in html_to_chunks(body):
+            passages.append({
+                "question": seed["question"],
+                "source_title": seed["source_title"],
+                "source_org": seed.get("source_org", "未標示"),
+                "source_type": seed.get("source_type", "官方網頁"),
+                "source_url": url,
+                "source_text": chunk,
+            })
+
+    # ② 首頁最新消息
+    ok, body = fetch_page(CDC_HOME)
+    if ok:
+        for url, title in extract_home_news(body):
+            passages.append({
+                "question": "疾管署最新消息",
+                "source_title": "疾管署首頁最新消息",
+                "source_org": "衛生福利部疾病管制署",
+                "source_type": "新聞稿／公告",
+                "source_url": url,
+                "source_text": title,
+            })
+    else:
+        errors.append(f"{CDC_HOME} → {body}")
+
+    if not passages:
+        return [], "無法連上官方網站：" + "；".join(errors[:2])
+
+    corpus = [" ".join(jieba.cut(p["source_text"])) for p in passages]
+    vec = TfidfVectorizer()
+    mat = vec.fit_transform(corpus)
+    q = vec.transform([" ".join(jieba.cut(user_query))])
+    sims = cosine_similarity(q, mat)[0]
+    ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
+
+    docs = []
+    for idx, score in ranked[:top_k]:
+        if score >= threshold:
+            d = dict(passages[idx])
+            d["similarity_score"] = round(float(score), 3)
+            d["checked_date"] = today          # 剛剛才從官網抓的
+            d["data_origin"] = "即時網路"
+            docs.append(d)
+    if not docs:
+        return [], "已連上官網，但沒有找到與問題相關的段落"
+    return docs, "ok"
+
+
+def smart_retrieve(user_query: str, retriever, use_live: bool):
+    """網路優先，失敗或無結果才用本機題庫。回傳 (docs, mode, message)。"""
+    if use_live:
+        try:
+            docs, msg = live_retrieve(user_query, retriever)
+        except Exception as e:
+            docs, msg = [], f"即時檢索發生錯誤：{e}"
+        if docs:
+            return docs, "live", msg
+        local = retriever.retrieve(user_query, top_k=2, threshold=0.05)
+        for d in local:
+            d["data_origin"] = "本機題庫（離線備援）"
+        return local, "local", msg
+    local = retriever.retrieve(user_query, top_k=2, threshold=0.05)
+    for d in local:
+        d["data_origin"] = "本機題庫"
+    return local, "local", "已關閉即時檢索"
+
+
 @st.cache_resource
 def init_rag_system():
     # 同時支援 data/flu_faq.json 與與 app.py 同層的 flu_faq.json
@@ -187,6 +345,7 @@ def create_word_report(question: str, answer: str, retrieved_docs: list) -> byte
             f"來源單位：{item.get('source_org', '未標示')}"
             f"（{item.get('source_type', '未分類')}）"
         )
+        doc.add_paragraph(f"資料來源類型：{item.get('data_origin', '本機題庫')}")
         doc.add_paragraph(f"連結：{item['source_url']}")
         doc.add_paragraph(f"內容核對日期：{format_checked_date(item.get('checked_date'))}")
         if item.get("link_checked_date"):
@@ -218,6 +377,8 @@ st.warning(
 )
 
 faq_data, retriever = init_rag_system()
+use_live = st.sidebar.toggle("🌐 優先使用即時網路資料", value=True,
+                             help="開啟：先從官方網站抓；失敗才用本機題庫")
 
 if faq_data and retriever:
     # 題庫概況：筆數與「最新／最舊」核對日期（以今天重新計算）
@@ -252,8 +413,12 @@ if faq_data and retriever:
         if not user_query.strip():
             st.warning("請先輸入您的問題再點擊按鈕。")
         else:
-            with st.spinner("正在從衛教知識庫檢索最相關文獻..."):
-                retrieved_docs = retriever.retrieve(user_query, top_k=2, threshold=0.05)
+            with st.spinner("正在連線官方網站檢索最新資料..."):
+                retrieved_docs, mode, live_msg = smart_retrieve(user_query, retriever, use_live)
+            if mode == "live":
+                st.success("🌐 已使用即時網路資料（來自官方網站）")
+            elif use_live:
+                st.warning(f"📴 無法取得即時資料，已改用本機題庫。原因：{live_msg}")
 
             if not retrieved_docs:
                 st.error(
@@ -290,6 +455,7 @@ if faq_data and retriever:
                             f"**參考文獻 {i}：{doc['source_title']}** "
                             f"（餘弦相似度：`{doc['similarity_score']}`）"
                         )
+                        st.write(f"- **資料來源類型**：{doc.get('data_origin', '本機題庫')}")
                         st.write(f"- **對應題庫主題**：{doc['question']}")
                         st.write(
                             f"- **來源單位**：{doc.get('source_org', '未標示')}"
