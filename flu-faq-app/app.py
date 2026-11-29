@@ -105,8 +105,12 @@ class FluRAGRetriever:
 def init_rag_system():
     # 同時支援 data/flu_faq.json 與與 app.py 同層的 flu_faq.json
     base_dir = os.path.dirname(os.path.abspath(__file__))
+    cwd = os.getcwd()
+    # 原本的相對路徑（以執行目錄為準）放第一個，確保與舊版行為一致
     candidates = [
+        os.path.join(cwd, "data", "flu_faq.json"),
         os.path.join(base_dir, "data", "flu_faq.json"),
+        os.path.join(cwd, "flu_faq.json"),
         os.path.join(base_dir, "flu_faq.json"),
     ]
     for path in candidates:
@@ -115,7 +119,10 @@ def init_rag_system():
                 data = json.load(f)
             return data, FluRAGRetriever(data)
 
-    st.error("找不到衛教資料檔 (data/flu_faq.json)，請確認檔案結構。")
+    st.error(
+        "找不到衛教資料檔 (data/flu_faq.json)，請確認檔案結構。\n\n"
+        "已嘗試的路徑：\n" + "\n".join(f"- `{p}`" for p in candidates)
+    )
     return [], None
 
 
