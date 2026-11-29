@@ -69,6 +69,25 @@ def format_checked_date(value) -> str:
     return text
 
 
+# 口語／同義詞擴充：讓「費用」也能對到題庫裡的「公費、自費」等說法
+SYNONYMS = {
+    "費用": "自費 公費 收費 價格 多少錢 免費 掛號費 接種處置費",
+    "價格": "費用 自費 公費 收費 多少錢",
+    "多少錢": "費用 自費 公費 收費 價格",
+    "收費": "費用 自費 公費 價格",
+    "免費": "公費 費用 自費",
+    "症狀": "發燒 咳嗽 喉嚨痛 全身痠痛 頭痛 疲倦 類流感",
+    "副作用": "不良反應 接種後 反應 紅腫 發燒",
+    "打針": "接種 疫苗",
+    "預約": "接種 院所 預約",
+}
+
+
+def expand_query(q: str) -> str:
+    extra = [v for k, v in SYNONYMS.items() if k in q]
+    return q + " " + " ".join(extra) if extra else q
+
+
 # 1. R（Retrieval 檢索模組）：jieba 斷詞 + TF-IDF + 餘弦相似度
 class FluRAGRetriever:
     def __init__(self, faq_list: list):
@@ -91,7 +110,7 @@ class FluRAGRetriever:
         if not self.faq_list or self.doc_vectors is None:
             return []
 
-        query_cut = " ".join(jieba.cut(user_query))
+        query_cut = " ".join(jieba.cut(expand_query(user_query)))
         query_vec = self.vectorizer.transform([query_cut])
         similarities = cosine_similarity(query_vec, self.doc_vectors)[0]
 
@@ -224,7 +243,7 @@ def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float =
     corpus = [" ".join(jieba.cut(p["source_text"])) for p in passages]
     vec = TfidfVectorizer()
     mat = vec.fit_transform(corpus)
-    q = vec.transform([" ".join(jieba.cut(user_query))])
+    q = vec.transform([" ".join(jieba.cut(expand_query(user_query)))])
     sims = cosine_similarity(q, mat)[0]
     # 新聞標題很短，TF-IDF 分數容易偏高，打五折避免擠掉衛教內文
     sims = [s * 0.5 if passages[i]["source_title"] == "疾管署首頁最新消息" else s
