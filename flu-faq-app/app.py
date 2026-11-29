@@ -188,7 +188,13 @@ def create_word_report(question: str, answer: str, retrieved_docs: list) -> byte
             f"（{item.get('source_type', '未分類')}）"
         )
         doc.add_paragraph(f"連結：{item['source_url']}")
-        doc.add_paragraph(f"資料核對日期：{format_checked_date(item.get('checked_date'))}")
+        doc.add_paragraph(f"內容核對日期：{format_checked_date(item.get('checked_date'))}")
+        if item.get("link_checked_date"):
+            doc.add_paragraph(
+                f"自動檢查：{item.get('link_status', '未檢查')}，"
+                f"{format_checked_date(item.get('link_checked_date'))}；"
+                f"{item.get('verify_status', '')}"
+            )
 
     buffer = io.BytesIO()
     doc.save(buffer)
@@ -290,7 +296,15 @@ if faq_data and retriever:
                             f"（{doc.get('source_type', '未分類')}）"
                         )
                         st.write(f"- **連結**：[{doc['source_url']}]({doc['source_url']})")
-                        st.write(f"- **資料核對日期**：{format_checked_date(doc.get('checked_date'))}")
+                        st.write(f"- **內容核對日期**：{format_checked_date(doc.get('checked_date'))}")
+                        if doc.get("review_note"):
+                            st.warning(doc["review_note"])
+                        if doc.get("link_checked_date"):
+                            st.write(
+                                f"- **自動檢查**：{doc.get('link_status', '未檢查')}，"
+                                f"{format_checked_date(doc.get('link_checked_date'))}；"
+                                f"{doc.get('verify_status', '')}"
+                            )
 
                 docx_bytes = create_word_report(user_query, final_answer, retrieved_docs)
                 st.download_button(
