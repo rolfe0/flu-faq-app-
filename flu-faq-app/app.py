@@ -163,8 +163,9 @@ def fetch_page(url: str):
         return False, f"{type(e).__name__}: {e}"
 
 
-def html_to_chunks(body: str, max_len: int = 250):
+def html_to_chunks(body: str, max_len: int = 400):
     """把網頁轉成純文字，再合併成約 250 字的段落供檢索。"""
+    body = body.split('id="footer"')[0]  # 疾管署頁面底部的整排導覽選單，不是內文
     body = re.sub(r"(?is)<(script|style|noscript|header|footer|nav)\b.*?</\1>", "", body)
     body = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section)>", "\n", body)
     body = re.sub(r"(?s)<[^>]+>", "", body)
@@ -193,13 +194,15 @@ def extract_home_news(body: str):
     return out
 
 
-def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float = 0.05):
+def live_retrieve(user_query: str, retriever, top_k: int = 5, threshold: float = 0.05):
     """
     回傳 (docs, status_message)。
     來源：①題庫中最相關條目所指向的官方網頁（即時抓取）②疾管署首頁最新消息。
     """
     today = now_taipei().date().isoformat()
     passages, errors, used_urls = [], [], set()
+    debug = {"fetched": [], "top_candidates": []}
+    st.session_state["live_debug"] = debug
 
     # ① 用題庫找出「該去哪些官方頁面」，再即時抓取頁面內容
     for seed in retriever.retrieve(user_query, top_k=3, threshold=0.0):
@@ -210,8 +213,11 @@ def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float =
         ok, body = fetch_page(url)
         if not ok:
             errors.append(f"{url} → {body}")
+            debug["fetched"].append({"url": url, "ok": False, "detail": body})
             continue
-        for chunk in html_to_chunks(body):
+        chunks = html_to_chunks(body)
+        debug["fetched"].append({"url": url, "ok": True, "段落數": len(chunks)})
+        for chunk in chunks:
             passages.append({
                 "question": seed["question"],
                 "source_title": seed["source_title"],
@@ -249,6 +255,11 @@ def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float =
     sims = [s * 0.5 if passages[i]["source_title"] == "疾管署首頁最新消息" else s
             for i, s in enumerate(sims)]
     ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
+    debug["top_candidates"] = [
+        {"分數": round(float(sc), 3), "網址": passages[i]["source_url"],
+         "內容前60字": passages[i]["source_text"][:60]}
+        for i, sc in ranked[:8]
+    ]
 
     docs = []
     for idx, score in ranked[:top_k]:
@@ -448,6 +459,10 @@ if faq_data and retriever:
                 st.success("🌐 已使用即時網路資料（來自官方網站）")
             elif use_live:
                 st.warning(f"📴 無法取得即時資料，已改用本機題庫。原因：{live_msg}")
+            with st.expander("🔧 檢索診斷（抓了哪些網頁、哪些段落分數最高）"):
+                st.write(f"檢索模式：{mode}｜訊息：{live_msg}")
+                st.write(f"擴充後的查詢：{expand_query(user_query)}")
+                st.json(st.session_state.get("live_debug", {}))
 
             if not retrieved_docs:
                 st.error(
@@ -507,4 +522,4 @@ if faq_data and retriever:
                     data=docx_bytes,
                     file_name=f"流感預防衛教諮詢報告_{now_taipei():%Y%m%d_%H%M}.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                )
+                ) 
