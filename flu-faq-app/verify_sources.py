@@ -15,10 +15,20 @@ import json
 import re
 import sys
 import urllib.request
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
 DEFAULT_PATH = "data/flu_faq.json"
+# 只接受政府衛生機構網域（可自行增減）
+ALLOWED_DOMAINS = ("cdc.gov.tw", "mohw.gov.tw", "fda.gov.tw", "hpa.gov.tw")
+
+
+def is_authoritative(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in ALLOWED_DOMAINS)
+
+
 HEADERS = {"User-Agent": "Mozilla/5.0 (flu-faq-verifier; +https://github.com)"}
 
 
@@ -58,6 +68,12 @@ def main():
 
     for item in data:
         url = item["source_url"]
+        if not is_authoritative(url):
+            item["link_checked_date"] = today
+            item["link_status"] = "未檢查"
+            item["verify_status"] = "來源網域不在權威機構白名單，需改用官方來源或人工複核"
+            failed += 1
+            continue
         if url not in cache:
             cache[url] = fetch(url)
         ok, kind, body = cache[url]
