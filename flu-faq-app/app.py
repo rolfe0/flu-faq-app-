@@ -79,6 +79,10 @@ SYNONYMS = {
     "症狀": "發燒 咳嗽 喉嚨痛 全身痠痛 頭痛 疲倦 類流感",
     "副作用": "不良反應 接種後 反應 紅腫 發燒",
     "打針": "接種 疫苗",
+    "誰可以打": "對象 資格 接種對象 公費對象 符合 接種資格",
+    "誰能打": "對象 資格 接種對象 符合",
+    "施打": "接種",
+    "可以打": "接種 對象 資格",
     "預約": "接種 院所 預約",
 }
 
@@ -194,40 +198,74 @@ def extract_home_news(body: str):
     return out
 
 
+def _best_chunk_for_seed(seed: dict, chunks: list):
+    """在官方頁面的段落中，找出最接近該題庫條目的那一段（連同下一段，避免清單被切斷）。"""
+    if not chunks:
+        return None, 0.0
+    ref = f"{seed['question']} {seed['source_text']}"
+    vec = TfidfVectorizer()
+    mat = vec.fit_transform([" ".join(jieba.cut(c)) for c in chunks] + [" ".join(jieba.cut(ref))])
+    sims = cosine_similarity(mat[-1], mat[:-1])[0]
+    i = int(sims.argmax())
+    text = chunks[i] + (" " + chunks[i + 1] if i + 1 < len(chunks) else "")
+    return text, float(sims[i])
+
+
 def live_retrieve(user_query: str, retriever, top_k: int = 5, threshold: float = 0.05):
     """
     回傳 (docs, status_message)。
-    來源：①題庫中最相關條目所指向的官方網頁（即時抓取）②疾管署首頁最新消息。
+    ① 題庫最相關的條目 → 到它所指的官方頁面找「對應的即時段落」（優先）
+    ② 其餘頁面段落依使用者問題排名補足
+    ③ 問題與最新動態有關時，才加入首頁新聞
     """
     today = now_taipei().date().isoformat()
-    passages, errors, used_urls = [], [], set()
-    debug = {"fetched": [], "top_candidates": []}
+    passages, errors = [], []
+    aligned = []
+    page_chunks = {}
+    debug = {"fetched": [], "aligned": [], "top_candidates": []}
     st.session_state["live_debug"] = debug
 
-    # ① 用題庫找出「該去哪些官方頁面」，再即時抓取頁面內容
-    for seed in retriever.retrieve(user_query, top_k=5, threshold=0.0):
+    seeds = retriever.retrieve(user_query, top_k=5, threshold=0.0)
+    for rank, seed in enumerate(seeds):
         url = seed["source_url"]
-        if url in used_urls:
-            continue
-        used_urls.add(url)
-        ok, body = fetch_page(url)
-        if not ok:
-            errors.append(f"{url} → {body}")
-            debug["fetched"].append({"url": url, "ok": False, "detail": body})
-            continue
-        chunks = html_to_chunks(body)
-        debug["fetched"].append({"url": url, "ok": True, "段落數": len(chunks)})
-        for chunk in chunks:
-            passages.append({
-                "question": seed["question"],
-                "source_title": seed["source_title"],
-                "source_org": seed.get("source_org", "未標示"),
-                "source_type": seed.get("source_type", "官方網頁"),
-                "source_url": url,
-                "source_text": chunk,
-            })
+        if url not in page_chunks:
+            ok, body = fetch_page(url)
+            if not ok:
+                errors.append(f"{url} → {body}")
+                debug["fetched"].append({"url": url, "ok": False, "detail": body})
+                page_chunks[url] = None
+                continue
+            chunks = html_to_chunks(body)
+            page_chunks[url] = chunks
+            debug["fetched"].append({"url": url, "ok": True, "段落數": len(chunks)})
+            for chunk in chunks:
+                passages.append({
+                    "question": seed["question"],
+                    "source_title": seed["source_title"],
+                    "source_org": seed.get("source_org", "未標示"),
+                    "source_type": seed.get("source_type", "官方網頁"),
+                    "source_url": url,
+                    "source_text": chunk,
+                })
+        chunks = page_chunks.get(url)
+        # 題庫前兩名且分數達標：找該頁面中對應的即時段落
+        if rank < 2 and chunks and seed["similarity_score"] >= threshold:
+            text, sim = _best_chunk_for_seed(seed, chunks)
+            debug["aligned"].append({"題庫主題": seed["question"], "頁面對應相似度": round(sim, 3)})
+            if text and sim >= 0.1:
+                aligned.append({
+                    "question": seed["question"],
+                    "source_title": seed["source_title"],
+                    "source_org": seed.get("source_org", "未標示"),
+                    "source_type": seed.get("source_type", "官方網頁"),
+                    "source_url": url,
+                    "source_text": text,
+                    "similarity_score": seed["similarity_score"],
+                    "checked_date": today,
+                    "data_origin": "即時網路（對應題庫主題）",
+                })
 
-    # ② 首頁最新消息：只在問題與「最新動態」有關時才加入
+    # 首頁最新消息：只在問題與「最新動態」有關時才加入
     wants_news = bool(re.search(r"最新|公告|新聞|疫情|藥劑|截止|目前|今年|本週|這週", user_query))
     ok, body = fetch_page(CDC_HOME) if wants_news else (False, "")
     if wants_news and ok:
@@ -243,32 +281,34 @@ def live_retrieve(user_query: str, retriever, top_k: int = 5, threshold: float =
     elif wants_news:
         errors.append(f"{CDC_HOME} → {body}")
 
-    if not passages:
+    if not passages and not aligned:
         return [], "無法連上官方網站：" + "；".join(errors[:2])
 
-    corpus = [" ".join(jieba.cut(p["source_text"])) for p in passages]
-    vec = TfidfVectorizer()
-    mat = vec.fit_transform(corpus)
-    q = vec.transform([" ".join(jieba.cut(expand_query(user_query)))])
-    sims = cosine_similarity(q, mat)[0]
-    # 新聞標題很短，TF-IDF 分數容易偏高，打五折避免擠掉衛教內文
-    sims = [s * 0.5 if passages[i]["source_title"] == "疾管署首頁最新消息" else s
-            for i, s in enumerate(sims)]
-    ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
-    debug["top_candidates"] = [
-        {"分數": round(float(sc), 3), "網址": passages[i]["source_url"],
-         "內容前60字": passages[i]["source_text"][:60]}
-        for i, sc in ranked[:8]
-    ]
-
-    docs = []
-    for idx, score in ranked[:top_k]:
-        if score >= threshold:
-            d = dict(passages[idx])
-            d["similarity_score"] = round(float(score), 3)
-            d["checked_date"] = today          # 剛剛才從官網抓的
-            d["data_origin"] = "即時網路"
-            docs.append(d)
+    docs = list(aligned)
+    if passages:
+        corpus = [" ".join(jieba.cut(p["source_text"])) for p in passages]
+        vec = TfidfVectorizer()
+        mat = vec.fit_transform(corpus)
+        q = vec.transform([" ".join(jieba.cut(expand_query(user_query)))])
+        sims = cosine_similarity(q, mat)[0]
+        sims = [x * 0.5 if passages[i]["source_title"] == "疾管署首頁最新消息" else x
+                for i, x in enumerate(sims)]
+        ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
+        debug["top_candidates"] = [
+            {"分數": round(float(sc), 3), "網址": passages[i]["source_url"],
+             "內容前60字": passages[i]["source_text"][:60]}
+            for i, sc in ranked[:8]
+        ]
+        seen = {d["source_text"][:40] for d in docs}
+        for idx, score in ranked:
+            if len(docs) >= top_k:
+                break
+            if score >= threshold and passages[idx]["source_text"][:40] not in seen:
+                d = dict(passages[idx])
+                d["similarity_score"] = round(float(score), 3)
+                d["checked_date"] = today
+                d["data_origin"] = "即時網路"
+                docs.append(d)
     if not docs:
         return [], "已連上官網，但沒有找到與問題相關的段落"
     return docs, "ok"
