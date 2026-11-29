@@ -202,9 +202,10 @@ def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float =
                 "source_text": chunk,
             })
 
-    # ② 首頁最新消息
-    ok, body = fetch_page(CDC_HOME)
-    if ok:
+    # ② 首頁最新消息：只在問題與「最新動態」有關時才加入
+    wants_news = bool(re.search(r"最新|公告|新聞|疫情|藥劑|截止|目前|今年|本週|這週", user_query))
+    ok, body = fetch_page(CDC_HOME) if wants_news else (False, "")
+    if wants_news and ok:
         for url, title in extract_home_news(body):
             passages.append({
                 "question": "疾管署最新消息",
@@ -214,7 +215,7 @@ def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float =
                 "source_url": url,
                 "source_text": title,
             })
-    else:
+    elif wants_news:
         errors.append(f"{CDC_HOME} → {body}")
 
     if not passages:
@@ -225,6 +226,9 @@ def live_retrieve(user_query: str, retriever, top_k: int = 3, threshold: float =
     mat = vec.fit_transform(corpus)
     q = vec.transform([" ".join(jieba.cut(user_query))])
     sims = cosine_similarity(q, mat)[0]
+    # 新聞標題很短，TF-IDF 分數容易偏高，打五折避免擠掉衛教內文
+    sims = [s * 0.5 if passages[i]["source_title"] == "疾管署首頁最新消息" else s
+            for i, s in enumerate(sims)]
     ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
 
     docs = []
@@ -248,6 +252,12 @@ def smart_retrieve(user_query: str, retriever, use_live: bool):
         except Exception as e:
             docs, msg = [], f"即時檢索發生錯誤：{e}"
         if docs:
+            has_content = any(d["source_title"] != "疾管署首頁最新消息" for d in docs)
+            if not has_content:
+                extra = retriever.retrieve(user_query, top_k=1, threshold=0.05)
+                for d in extra:
+                    d["data_origin"] = "本機題庫（補充：即時頁面無相關內文）"
+                docs = docs + extra
             return docs, "live", msg
         local = retriever.retrieve(user_query, top_k=2, threshold=0.05)
         for d in local:
