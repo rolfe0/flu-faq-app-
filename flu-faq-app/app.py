@@ -205,7 +205,7 @@ def live_retrieve(user_query: str, retriever, top_k: int = 5, threshold: float =
     st.session_state["live_debug"] = debug
 
     # ① 用題庫找出「該去哪些官方頁面」，再即時抓取頁面內容
-    for seed in retriever.retrieve(user_query, top_k=3, threshold=0.0):
+    for seed in retriever.retrieve(user_query, top_k=5, threshold=0.0):
         url = seed["source_url"]
         if url in used_urls:
             continue
@@ -315,7 +315,9 @@ def init_rag_system():
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return data, FluRAGRetriever(data)
+            r = FluRAGRetriever(data)
+            r.data_path = path
+            return data, r
 
     st.error(
         "找不到衛教資料檔 (data/flu_faq.json)，請確認檔案結構。\n\n"
@@ -424,6 +426,7 @@ if faq_data and retriever:
     # 題庫概況：筆數與「最新／最舊」核對日期（以今天重新計算）
     valid_dates = [d for d in (parse_date(x.get("checked_date")) for x in faq_data) if d]
     if valid_dates:
+        st.caption(f"📂 題庫檔案：{getattr(retriever, 'data_path', '未知')}")
         st.caption(
             f"📖 目前今天日期：{now_taipei():%Y-%m-%d}｜題庫共 {len(faq_data)} 筆｜"
             f"資料核對日期範圍：{min(valid_dates):%Y-%m-%d} ～ {max(valid_dates):%Y-%m-%d}"
@@ -460,6 +463,7 @@ if faq_data and retriever:
             elif use_live:
                 st.warning(f"📴 無法取得即時資料，已改用本機題庫。原因：{live_msg}")
             with st.expander("🔧 檢索診斷（抓了哪些網頁、哪些段落分數最高）"):
+                st.write(f"題庫檔案路徑：`{getattr(retriever, 'data_path', '未知')}`｜共 {len(faq_data)} 筆")
                 st.write(f"檢索模式：{mode}｜訊息：{live_msg}")
                 st.write(f"擴充後的查詢：{expand_query(user_query)}")
                 st.json(st.session_state.get("live_debug", {}))
@@ -522,4 +526,4 @@ if faq_data and retriever:
                     data=docx_bytes,
                     file_name=f"流感預防衛教諮詢報告_{now_taipei():%Y%m%d_%H%M}.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                ) 
+                )
