@@ -314,8 +314,18 @@ def live_retrieve(user_query: str, retriever, top_k: int = 5, threshold: float =
     return docs, "ok"
 
 
-def smart_retrieve(user_query: str, retriever, use_live: bool):
-    """網路優先，失敗或無結果才用本機題庫。回傳 (docs, mode, message)。"""
+def smart_retrieve(user_query: str, retriever, use_live: bool, crawled=None):
+    """爬蟲索引 → 即時抓取官方頁面 → 本機題庫。回傳 (docs, mode, message)。"""
+    if crawled is not None:
+        docs = crawled.retrieve(user_query, top_k=5)
+        if docs:
+            st.session_state["live_debug"] = {
+                "索引建立時間": crawled.generated_at,
+                "索引規模": f"{crawled.page_count} 頁、{len(crawled.records)} 段",
+                "命中": [{"分數": d["similarity_score"], "標題": d["source_title"][:30],
+                         "網址": d["source_url"]} for d in docs],
+            }
+            return docs, "index", crawled.generated_at
     if use_live:
         try:
             docs, msg = live_retrieve(user_query, retriever)
@@ -337,6 +347,90 @@ def smart_retrieve(user_query: str, retriever, use_live: bool):
     for d in local:
         d["data_origin"] = "本機題庫"
     return local, "local", "已關閉即時檢索"
+
+
+# ---------------------------------------------------------------------------
+# 爬蟲索引檢索：讀取 crawler.py 事先爬好的 data/crawled_index.json
+# ---------------------------------------------------------------------------
+def org_from_url(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith("cdc.gov.tw"):
+        return "衛生福利部疾病管制署"
+    if host.endswith("mohw.gov.tw"):
+        return "衛生福利部"
+    if host.endswith("fda.gov.tw"):
+        return "衛生福利部食品藥物管理署"
+    if host.endswith("hpa.gov.tw"):
+        return "衛生福利部國民健康署"
+    return host or "未標示"
+
+
+class CrawledRetriever:
+    def __init__(self, index: dict):
+        self.generated_at = index.get("generated_at", "未知")
+        self.records = []
+        for p in index.get("pages", []):
+            for c in p.get("chunks", []):
+                self.records.append({
+                    "title": p.get("title", ""), "url": p["url"],
+                    "updated": p.get("updated", ""), "checked": p.get("fetched_date", ""),
+                    "text": c,
+                })
+        self.page_count = len(index.get("pages", []))
+        self.vectorizer = TfidfVectorizer()
+        self.mat = None
+        if self.records:
+            corpus = [" ".join(jieba.cut(f"{r['title']} {r['text']}")) for r in self.records]
+            self.mat = self.vectorizer.fit_transform(corpus)
+
+    def retrieve(self, user_query: str, top_k: int = 5, threshold: float = 0.08, per_page: int = 2):
+        if self.mat is None:
+            return []
+        q = self.vectorizer.transform([" ".join(jieba.cut(expand_query(user_query)))])
+        sims = cosine_similarity(q, self.mat)[0]
+        ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
+        results, per_url = [], {}
+        for idx, score in ranked:
+            if len(results) >= top_k or score < threshold:
+                break
+            r = self.records[idx]
+            if per_url.get(r["url"], 0) >= per_page:
+                continue
+            per_url[r["url"]] = per_url.get(r["url"], 0) + 1
+            origin = "爬蟲索引" + (f"（頁面更新日 {r['updated']}）" if r["updated"] else "")
+            results.append({
+                "question": r["title"] or "（無標題）",
+                "source_title": r["title"] or r["url"],
+                "source_org": org_from_url(r["url"]),
+                "source_type": "官方網頁（爬蟲索引）",
+                "source_url": r["url"],
+                "source_text": r["text"],
+                "similarity_score": round(float(score), 3),
+                "checked_date": r["checked"],
+                "data_origin": origin,
+            })
+        return results
+
+
+@st.cache_resource
+def init_crawled_index():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cwd = os.getcwd()
+    for path in [
+        os.path.join(cwd, "data", "crawled_index.json"),
+        os.path.join(base_dir, "data", "crawled_index.json"),
+        os.path.join(cwd, "crawled_index.json"),
+        os.path.join(base_dir, "crawled_index.json"),
+    ]:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    r = CrawledRetriever(json.load(f))
+                r.data_path = path
+                return r if r.records else None
+            except Exception:
+                return None
+    return None
 
 
 @st.cache_resource
@@ -459,6 +553,12 @@ st.warning(
 )
 
 faq_data, retriever = init_rag_system()
+crawled_index = init_crawled_index()
+use_index = st.sidebar.toggle(
+    "🕷️ 使用爬蟲索引", value=crawled_index is not None, disabled=crawled_index is None,
+    help="開啟：先查 crawler.py 事先爬好的官方頁面索引；查不到才即時抓取／用題庫。"
+         + ("" if crawled_index else "（尚未找到 data/crawled_index.json）"),
+)
 use_live = st.sidebar.toggle("🌐 優先使用即時網路資料", value=True,
                              help="開啟：先從官方網站抓；失敗才用本機題庫")
 
@@ -466,6 +566,8 @@ if faq_data and retriever:
     # 題庫概況：筆數與「最新／最舊」核對日期（以今天重新計算）
     valid_dates = [d for d in (parse_date(x.get("checked_date")) for x in faq_data) if d]
     if valid_dates:
+        if crawled_index is not None:
+            st.caption(f"🕷️ 爬蟲索引：{crawled_index.page_count} 頁、{len(crawled_index.records)} 段｜建立於 {crawled_index.generated_at}")
         st.caption(f"📂 題庫檔案：{getattr(retriever, 'data_path', '未知')}")
         st.caption(
             f"📖 目前今天日期：{now_taipei():%Y-%m-%d}｜題庫共 {len(faq_data)} 筆｜"
@@ -497,8 +599,11 @@ if faq_data and retriever:
             st.warning("請先輸入您的問題再點擊按鈕。")
         else:
             with st.spinner("正在連線官方網站檢索最新資料..."):
-                retrieved_docs, mode, live_msg = smart_retrieve(user_query, retriever, use_live)
-            if mode == "live":
+                retrieved_docs, mode, live_msg = smart_retrieve(
+                    user_query, retriever, use_live, crawled_index if use_index else None)
+            if mode == "index":
+                st.success(f"🕷️ 已使用爬蟲索引（建立於 {live_msg}）")
+            elif mode == "live":
                 st.success("🌐 已使用即時網路資料（來自官方網站）")
             elif use_live:
                 st.warning(f"📴 無法取得即時資料，已改用本機題庫。原因：{live_msg}")
