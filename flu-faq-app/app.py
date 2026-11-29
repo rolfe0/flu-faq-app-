@@ -12,7 +12,6 @@ import jieba
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from google import genai
-from google.genai import types
 from dotenv import load_dotenv
 from docx import Document
 
@@ -398,43 +397,6 @@ def generate_rag_answer(user_question: str, retrieved_docs: list):
         return f"API_ERROR: {str(e)}"
 
 
-# 2-2. 網路搜尋：用 Gemini 內建的 Google 搜尋，不依賴題庫
-def search_answer(question: str):
-    """回傳 {"ok": True, "text":..., "sources":[{title, uri}]} 或 {"ok": False, "error":...}"""
-    prompt = f"""你是一般醫療衛教文字整理助手。請使用 Google 搜尋，優先採用台灣官方機構
-（衛生福利部疾病管制署 cdc.gov.tw、衛生福利部 mohw.gov.tw、食品藥物管理署、國民健康署）的最新資訊回答。
-要求：
-1. 用繁體中文，條列式、簡短白話。
-2. 只根據搜尋到的資料；嚴禁診斷、開藥或提供個人化治療建議。
-3. 日期、對象、金額等數字以官方頁面為準；若查不到官方資料，請明說「查不到官方資料」，不可憑空補充。
-
-使用者問題：{question}"""
-    try:
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                tools=[types.Tool(google_search=types.GoogleSearch())]
-            ),
-        )
-        text = resp.text
-        if not text:
-            return {"ok": False, "error": "模型未回傳文字"}
-        gm = resp.candidates[0].grounding_metadata if resp.candidates else None
-        sources, seen = [], set()
-        for ch in (getattr(gm, "grounding_chunks", None) or []):
-            web = getattr(ch, "web", None)
-            uri = getattr(web, "uri", None) if web else None
-            if uri and uri not in seen:
-                seen.add(uri)
-                sources.append({"title": getattr(web, "title", "") or "", "uri": uri})
-        if not sources:
-            return {"ok": False, "error": "搜尋沒有回傳來源，無法標示出處"}
-        return {"ok": True, "text": text, "sources": sources}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-
-
 # 3. Word 衛教報告匯出模組
 def create_word_report(question: str, answer: str, retrieved_docs: list) -> bytes:
     doc = Document()
@@ -497,8 +459,6 @@ st.warning(
 )
 
 faq_data, retriever = init_rag_system()
-use_search = st.sidebar.toggle("🔎 先用 Google 搜尋網路資料", value=True,
-                               help="開啟：直接上網搜尋（優先官方來源）；失敗才改用官方頁面抓取／本機題庫")
 use_live = st.sidebar.toggle("🌐 優先使用即時網路資料", value=True,
                              help="開啟：先從官方網站抓；失敗才用本機題庫")
 
@@ -536,40 +496,6 @@ if faq_data and retriever:
         if not user_query.strip():
             st.warning("請先輸入您的問題再點擊按鈕。")
         else:
-            web_result = None
-            if use_search and has_api_key and client:
-                with st.spinner("正在上網搜尋最新資料..."):
-                    web_result = search_answer(user_query)
-                if not web_result["ok"]:
-                    st.warning(f"🔎 網路搜尋失敗，改用官方頁面抓取／本機題庫。原因：{web_result['error']}")
-            if web_result and web_result["ok"]:
-                st.success("🌐 已使用網路搜尋結果（Google 搜尋，優先官方來源）")
-                st.write(web_result["text"])
-                st.caption(f"🕒 查詢時間：{now_taipei():%Y-%m-%d %H:%M}（台北時間）")
-                st.markdown("---")
-                st.markdown("### 📚 搜尋來源")
-                web_docs = []
-                for i, src in enumerate(web_result["sources"], start=1):
-                    label = src["title"] or src["uri"]
-                    official = any(d in label.lower() for d in ALLOWED_DOMAINS)
-                    tag = "✅ 官方網域" if official else "⚠️ 非官方來源，請自行判斷"
-                    st.write(f"{i}. [{label}]({src['uri']})　{tag}")
-                    web_docs.append({
-                        "source_title": label,
-                        "similarity_score": "網路搜尋",
-                        "source_org": "Google 搜尋結果",
-                        "source_type": "官方網域" if official else "非官方來源",
-                        "source_url": src["uri"],
-                        "checked_date": now_taipei().date().isoformat(),
-                        "data_origin": "網路搜尋",
-                    })
-                st.download_button(
-                    label="📥 下載本次衛教諮詢報告 (.docx)",
-                    data=create_word_report(user_query, web_result["text"], web_docs),
-                    file_name=f"流感預防衛教諮詢報告_{now_taipei():%Y%m%d_%H%M}.docx",
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                )
-                st.stop()
             with st.spinner("正在連線官方網站檢索最新資料..."):
                 retrieved_docs, mode, live_msg = smart_retrieve(user_query, retriever, use_live)
             if mode == "live":
