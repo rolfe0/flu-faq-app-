@@ -607,12 +607,6 @@ if faq_data and retriever:
                 st.success("🌐 已使用即時網路資料（來自官方網站）")
             elif use_live:
                 st.warning(f"📴 無法取得即時資料，已改用本機題庫。原因：{live_msg}")
-            with st.expander("🔧 檢索診斷（抓了哪些網頁、哪些段落分數最高）"):
-                st.write(f"題庫檔案路徑：`{getattr(retriever, 'data_path', '未知')}`｜共 {len(faq_data)} 筆")
-                st.write(f"檢索模式：{mode}｜訊息：{live_msg}")
-                st.write(f"擴充後的查詢：{expand_query(user_query)}")
-                st.json(st.session_state.get("live_debug", {}))
-
             if not retrieved_docs:
                 st.error(
                     "🔍 **檢索結果**：目前衛教資料庫中找不到與您問題高度相關的流感資料。\n\n"
