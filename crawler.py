@@ -303,7 +303,7 @@ def main():
                 chunks = chunk_lines(lines)
                 new_pages[url] = {
                     "url": url,
-                    "title": extract_title(raw),
+                    "title": extract_title(raw) or (lines[0][:40] if lines else ""),
                     "updated": extract_updated(raw),
                     "hash": digest,
                     "fetched_date": today,
