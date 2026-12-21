@@ -497,7 +497,7 @@ def generate_rag_answer(user_question: str, retrieved_docs: list):
 # 3. Word 衛教報告匯出模組
 def create_word_report(question: str, answer: str, retrieved_docs: list) -> bytes:
     doc = Document()
-    doc.add_heading("流感預防 RAG 智慧衛教諮詢報告", level=0)
+    doc.add_heading("流感預防衛教諮詢報告", level=0)
 
     # 報告產生時間（台北時間）
     doc.add_paragraph(f"報告產生時間：{now_taipei():%Y-%m-%d %H:%M}（台北時間）")
@@ -542,13 +542,12 @@ def create_word_report(question: str, answer: str, retrieved_docs: list) -> byte
 
 # 4. 網站前端介面
 st.set_page_config(
-    page_title="流感預防 RAG 智慧衛教系統",
+    page_title="流感預防衛教系統",
     page_icon="🛡️",
     layout="centered"
 )
 
-st.title("🛡️ 流感預防 RAG 智慧衛教系統")
-st.caption("結合 TF-IDF 語意檢索（Retrieval）與大語言模型生成（Generation）之衛教輔助原型")
+st.title("🛡️ 流感預防衛教系統")
 
 st.warning(
     "⚠️ **重要提醒**：本系統只提供一般衛教資訊，不能取代醫療人員判斷。"
