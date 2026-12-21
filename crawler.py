@@ -44,6 +44,12 @@ DEFAULT_SEEDS = [
     "https://www.cdc.gov.tw/Category/List/JPpvMPdtecyvEo1QNitvyA",  # 疫苗簡介
     "https://www.cdc.gov.tw/Category/List/TcKynGco9G59NR02tsMyaQ",  # 預防接種單位及諮詢資訊
     "https://www.cdc.gov.tw/Bulletin/List/MmgtpeidAR5Ooai4-fgHzQ",  # 新聞稿
+    # 流感衛教問答頁（內含預防、症狀、公費對象、接種注意事項等）
+    "https://www.cdc.gov.tw/Category/QAPage/DQWXG19u2cXMH1jwGKXHug",
+    "https://www.cdc.gov.tw/Category/QAPage/YgeC_ca-wDJqW2fnH6CLdg",
+    "https://www.cdc.gov.tw/En/Category/QAPage/T93ZfoLyyuCaZvKf7v9eww",
+    "https://www.cdc.gov.tw/En/Category/QAPage/ZtgdkdK4_XGPN-OlS2s7sg",
+    "https://www.cdc.gov.tw/En/Category/QAPage/DJgcTnIjWNFo1qKKVEN_Ig",
 ]
 
 # 連結的文字或標題含這些關鍵字才跟進（避免沿著全站選單亂爬）
@@ -160,11 +166,20 @@ def extract_links(clean_html: str, base_url: str):
 
 
 def extract_title(raw: str) -> str:
-    m = re.search(r"(?is)<h1[^>]*>(.*?)</h1>", raw) or re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+    """優先用內文區第一個「有文字」的 h1；沒有再用 <title>（去掉網站名稱後綴）。"""
+    def clean(x):
+        x = html_lib.unescape(re.sub(r"(?s)<[^>]+>", "", x))
+        return re.sub(r"\s+", " ", x).strip()
+
+    for m in re.finditer(r"(?is)<h1[^>]*>(.*?)</h1>", raw):
+        t = clean(m.group(1))
+        if t:
+            return t
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
     if not m:
         return ""
-    t = html_lib.unescape(re.sub(r"(?s)<[^>]+>", "", m.group(1)))
-    return re.sub(r"\s+", " ", t).strip()
+    t = clean(m.group(1))
+    return re.split(r"\s+[-|–—]\s+(?:衛生福利部|Taiwan Centers)", t)[0].strip()
 
 
 def html_to_lines(clean_html: str):
@@ -202,7 +217,7 @@ def extract_updated(raw: str) -> str:
 # ---------------------------------------------------------------------------
 def load_seeds(faq_path: str):
     seeds = list(DEFAULT_SEEDS)
-    if os.path.exists(faq_path):
+    if faq_path and os.path.exists(faq_path):
         try:
             with open(faq_path, "r", encoding="utf-8") as f:
                 for item in json.load(f):
@@ -217,7 +232,7 @@ def load_seeds(faq_path: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data/crawled_index.json")
-    ap.add_argument("--faq", default="data/flu_faq.json")
+    ap.add_argument("--faq", default="", help="（選用）額外從此 JSON 的 source_url 欄位加入入口頁")
     ap.add_argument("--max-pages", type=int, default=120)
     ap.add_argument("--max-depth", type=int, default=2)
     ap.add_argument("--delay", type=float, default=1.5)
@@ -279,7 +294,7 @@ def main():
         if hits >= PAGE_MIN_HITS:
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             old = old_pages.get(url)
-            if old and old.get("hash") == digest:
+            if old and old.get("hash") == digest and old.get("title"):
                 old["fetched_date"] = today  # 今天確認過內容沒變
                 new_pages[url] = old
                 stats["unchanged"] += 1
